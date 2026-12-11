@@ -44,8 +44,8 @@ layer, OBS source, scripts, and app runtime.
   OpenXR application after changing the overscan dimensions.
 - **Camera smoothing** filters the recording camera only. Its strength and crop
   margin update live.
-- **UI layers** can include or omit separately submitted OpenXR quad layers in
-  the recording without changing the headset.
+- **UI layers** can include or omit separately submitted OpenXR quad and
+  cylinder layers in the recording without changing the headset.
 - **Dashboard preview** shows the active OpenXR shared image or native SteamVR
   compositor mirror in Control Center without requiring OBS to be open. It only
   attaches to SteamVR when SteamVR is already running.

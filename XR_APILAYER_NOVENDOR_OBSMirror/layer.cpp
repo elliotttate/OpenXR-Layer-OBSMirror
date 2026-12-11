@@ -1055,6 +1055,28 @@ namespace {
                                     }
                                 }
                             }
+                        } else if (hdr->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR && includeQuadLayers) {
+                            const XrCompositionLayerCylinderKHR* cylinderLayer =
+                                reinterpret_cast<const XrCompositionLayerCylinderKHR*>(hdr);
+                            if (isSwapchainHandled(cylinderLayer->subImage.swapchain)) {
+                                auto& swapchainState = _swapchains[cylinderLayer->subImage.swapchain];
+                                if (swapchainState._lastAcquiredIndex != swapchainState._lastCopiedIndex)
+                                    updateSwapChainImages(cylinderLayer->subImage.swapchain, nullptr, false);
+                                if ((swapchainState._dx11LastTexture || swapchainState._dx12LastTexture) && projView) {
+                                    // Project with the FOV of the eye being mirrored: the
+                                    // eyes' FOVs are asymmetric, so eye 0's would shift
+                                    // the cylinder sideways in right-eye capture.
+                                    uint32_t eyeIndex = _mirror->getEyeIndex();
+                                    if (eyeIndex >= _projectionViews.size() ||
+                                        (projLayer && eyeIndex >= projLayer->viewCount))
+                                        eyeIndex = 0;
+                                    _mirror->Blend(projView,
+                                                   _projectionViews[eyeIndex].fov,
+                                                   cylinderLayer,
+                                                   projLayer ? projLayer->space : XR_NULL_HANDLE,
+                                                   frameEndInfo->displayTime);
+                                }
+                            }
                         }
                     }
                     // Held frames are never copied into the mirror ring, so the
