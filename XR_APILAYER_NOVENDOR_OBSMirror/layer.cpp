@@ -978,6 +978,7 @@ namespace {
                                     if (eyeIndex >= projLayer->viewCount)
                                         eyeIndex = 0;
                                     renderedEyeIndex = eyeIndex;
+                                    cylinderView = &projLayer->views[eyeIndex];
                                     mirrorView2 = nullptr;
                                     logSubmissionDetail(projLayer, eyeIndex);
                                     if (!stereo && !_monoProjectionLogged) {
@@ -986,7 +987,6 @@ namespace {
                                             "mirroring it as mono (the OBS eye selection has no effect here)\n");
                                     }
                                     projView = &projLayer->views[eyeIndex];
-                                    cylinderView = projView;
                                     // An alternate-eye application moves the
                                     // viewpoint behind this view index by one
                                     // eye separation on every other frame;
