@@ -840,11 +840,15 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
         uv.endX = static_cast<float>(imgRect.offset.x + imgRect.extent.width) / static_cast<float>(srcDesc.Width);
         uv.startY = static_cast<float>(imgRect.offset.y) / static_cast<float>(srcDesc.Height);
         uv.endY = static_cast<float>(imgRect.offset.y + imgRect.extent.height) / static_cast<float>(srcDesc.Height);
+        writeQuadUVRange(uv);
+        return uv;
+    }
 
+    void D3D11Mirror::writeQuadUVRange(const UVRect& uv) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         CHECK_DX(_d3d11MirrorContext->Map(_quadVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
         if (!mapped.pData)
-            return uv;
+            return;
 
         float* pBuffer = static_cast<float*>(mapped.pData);
         memcpy(pBuffer, quad_verts, sizeof(quad_verts));
@@ -864,7 +868,6 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
         pBuffer[3 * row + 5] = uv.endY;
 
         _d3d11MirrorContext->Unmap(_quadVertexBuffer.Get(), 0);
-        return uv;
     }
 
     void D3D11Mirror::writeBlendConstants(float blendStartX,
@@ -964,10 +967,142 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
         XrRect2Di rect = {{0, 0}, {static_cast<int32_t>(_comp_desc.Width), static_cast<int32_t>(_comp_desc.Height)}};
         setTargetRect(rect);
 
-        // Set up camera matrices based on OpenXR's predicted viewpoint
-        // information; when camera smoothing is active, draw the quad from the
-        // same smoothed camera and cropped FOV as the eye image so overlays
-        // stay registered with the background.
+        quad_transform_buffer_t transform_buffer;
+        XMStoreFloat4x4(&transform_buffer.viewproj,
+                        XMMatrixTranspose(layerViewProjection(view, hmdFov, displayTime)));
+
+        XMFLOAT4 scalingVector = {
+            quad->size.width * ((float)view->subImage.imageRect.extent.width / (float)_comp_desc.Width), quad->size.height, 1.f, 1.f};
+        XMMATRIX mat_model = XMMatrixAffineTransformation(XMLoadFloat4(&scalingVector),
+                                                          DirectX::g_XMZero,
+                                                          XMLoadFloat4((XMFLOAT4*)&quad->pose.orientation),
+                                                          XMLoadFloat3((XMFLOAT3*)&quad->pose.position));
+        mat_model = XMMatrixMultiply(mat_model, layerSpaceTransform(quad->space, viewSpace, displayTime));
+
+        // Update the shader's constant buffer with the transform matrix info, and then draw the quad
+        XMStoreFloat4x4(&transform_buffer.world, XMMatrixTranspose(mat_model));
+        _d3d11MirrorContext->UpdateSubresource(_quadConstantBuffer.Get(), 0, nullptr, &transform_buffer, 0, 0);
+        _d3d11MirrorContext->DrawIndexed((UINT)_countof(quad_inds), 0, 0);
+    }
+
+    void D3D11Mirror::Blend(const XrCompositionLayerProjectionView* view,
+                            const XrFovf& hmdFov,
+                            const XrCompositionLayerCylinderKHR* cylinder,
+                            const DXGI_FORMAT format,
+                            const XrSpace viewSpace,
+                            const XrTime displayTime,
+                            const XrRect2Di* targetRect) {
+        // The OBS tessellation currently supports finite positive radii only;
+        // OpenXR's zero and positive-infinity radii denote infinite cylinders.
+        const float radius = cylinder->radius;
+        const float angle = cylinder->centralAngle;
+        if (!_initialized || !std::isfinite(radius) || !(radius > 0.0f) ||
+            !std::isfinite(angle) || !(angle > 0.0f && angle < XM_2PI) ||
+            !std::isfinite(cylinder->aspectRatio) || !(cylinder->aspectRatio > 0.0f))
+            return;
+
+        auto it = _sourceData.find(cylinder->subImage.swapchain);
+        if (it == _sourceData.end() || !it->second._texture)
+            return;
+
+        D3D11_TEXTURE2D_DESC srcDesc;
+        it->second._texture->GetDesc(&srcDesc);
+        if (srcDesc.Width == 0 || srcDesc.Height == 0 || cylinder->subImage.imageRect.extent.width <= 0 ||
+            cylinder->subImage.imageRect.extent.height <= 0)
+            return;
+
+        if (_compositorTexture == nullptr || _mirrorTextures.empty()) {
+            // A cylinder-only frame may arrive before any projection image has
+            // initialized the mirror ring. Use the submitted source format only
+            // for that initial allocation; never reformat an existing ring from
+            // a UI layer's texture format.
+            checkCopyTex(view->subImage.imageRect.extent.width, view->subImage.imageRect.extent.height, format);
+        }
+        if (_compositorTexture == nullptr || _mirrorTextures.empty())
+            return;
+
+        XrRect2Di fullRect = {{0, 0}, {static_cast<int32_t>(_comp_desc.Width), static_cast<int32_t>(_comp_desc.Height)}};
+        const XrRect2Di& drawRect = targetRect ? *targetRect : fullRect;
+        if (drawRect.extent.width <= 0 || drawRect.extent.height <= 0)
+            return;
+
+        syncToSource(it->second);
+        ScopedKeyedMutex lock(it->second._keyedMutex.Get());
+        noteSourceAcquire(lock.acquired());
+        if (!lock.acquired())
+            return;
+
+        writeBlendConstants(0.0f, 0.0f, static_cast<float>(cylinder->subImage.imageArrayIndex), 0.0f);
+        bindQuadPipeline(it->second);
+        drawCylinder(view, hmdFov, cylinder, viewSpace, displayTime, drawRect, srcDesc);
+    }
+
+    void D3D11Mirror::drawCylinder(const XrCompositionLayerProjectionView* view,
+                                   const XrFovf& hmdFov,
+                                   const XrCompositionLayerCylinderKHR* cylinder,
+                                   const XrSpace viewSpace,
+                                   const XrTime displayTime,
+                                   const XrRect2Di& targetRect,
+                                   const D3D11_TEXTURE2D_DESC& srcDesc) {
+        setTargetRect(targetRect);
+
+        quad_transform_buffer_t transform_buffer;
+        XMStoreFloat4x4(&transform_buffer.viewproj,
+                        XMMatrixTranspose(layerViewProjection(view, hmdFov, displayTime)));
+
+        // Same horizontal compensation as quad layers, applied in the layer's
+        // local frame before its pose.
+        const float widthScale =
+            static_cast<float>(view->subImage.imageRect.extent.width) / static_cast<float>(targetRect.extent.width);
+        const XMMATRIX mat_layer =
+            XMMatrixScaling(widthScale, 1.0f, 1.0f) *
+            XMMatrixAffineTransformation(DirectX::g_XMOne,
+                                         DirectX::g_XMZero,
+                                         XMLoadFloat4((XMFLOAT4*)&cylinder->pose.orientation),
+                                         XMLoadFloat3((XMFLOAT3*)&cylinder->pose.position)) *
+            layerSpaceTransform(cylinder->space, viewSpace, displayTime);
+
+        // XR_KHR_composition_layer_cylinder: the arc is centred on -Z around
+        // the layer's Y axis; its height follows from the arc length.
+        const float radius = cylinder->radius;
+        const float angle = cylinder->centralAngle;
+        const float height = radius * angle / cylinder->aspectRatio;
+        if (!std::isfinite(height))
+            return;
+        const uint32_t segments =
+            std::clamp(static_cast<uint32_t>(std::ceil(angle / (XM_PI / 64.0f))), 1u, 128u);
+        const float step = angle / static_cast<float>(segments);
+        const float chord = 2.0f * radius * std::sin(step * 0.5f);
+        const float centerDistance = radius * std::cos(step * 0.5f);
+
+        const XrRect2Di& imgRect = cylinder->subImage.imageRect;
+        UVRect full{};
+        full.startX = static_cast<float>(imgRect.offset.x) / static_cast<float>(srcDesc.Width);
+        full.endX = static_cast<float>(imgRect.offset.x + imgRect.extent.width) / static_cast<float>(srcDesc.Width);
+        full.startY = static_cast<float>(imgRect.offset.y) / static_cast<float>(srcDesc.Height);
+        full.endY = static_cast<float>(imgRect.offset.y + imgRect.extent.height) / static_cast<float>(srcDesc.Height);
+
+        for (uint32_t i = 0; i < segments; ++i) {
+            const float theta = -angle * 0.5f + step * (static_cast<float>(i) + 0.5f);
+            UVRect uv = full;
+            uv.startX = full.startX + (full.endX - full.startX) * static_cast<float>(i) / segments;
+            uv.endX = full.startX + (full.endX - full.startX) * static_cast<float>(i + 1) / segments;
+            writeQuadUVRange(uv);
+
+            const XMMATRIX mat_strip =
+                XMMatrixScaling(chord, height, 1.0f) * XMMatrixRotationY(-theta) *
+                XMMatrixTranslation(centerDistance * std::sin(theta), 0.0f, -centerDistance * std::cos(theta));
+            XMStoreFloat4x4(&transform_buffer.world, XMMatrixTranspose(mat_strip * mat_layer));
+            _d3d11MirrorContext->UpdateSubresource(_quadConstantBuffer.Get(), 0, nullptr, &transform_buffer, 0, 0);
+            _d3d11MirrorContext->DrawIndexed((UINT)_countof(quad_inds), 0, 0);
+        }
+    }
+
+    XMMATRIX D3D11Mirror::layerViewProjection(const XrCompositionLayerProjectionView* view,
+                                              const XrFovf& hmdFov,
+                                              const XrTime displayTime) {
+        // When camera smoothing is active, draw from the same smoothed camera
+        // and cropped FOV as the eye image so overlays stay registered.
         XrFovf projectionFov = hmdFov;
         XMMATRIX cameraPose = XMMatrixAffineTransformation(DirectX::g_XMOne,
                                                            DirectX::g_XMZero,
@@ -981,42 +1116,28 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
             const float cropScale = 1.0f - std::clamp(_pMirrorSurfaceData->smoothCrop, 0.0f, 25.0f) / 100.0f;
             projectionFov = scaleFovTan(hmdFov, cropScale);
         }
-        XMMATRIX mat_projection = d3dXrProjection(projectionFov, 0.05f, 100.0f);
-        XMMATRIX mat_view = XMMatrixInverse(nullptr, cameraPose);
+        return XMMatrixInverse(nullptr, cameraPose) * d3dXrProjection(projectionFov, 0.05f, 100.0f);
+    }
 
-        // Put camera matrices into the shader's constant buffer
-        quad_transform_buffer_t transform_buffer;
-        XMStoreFloat4x4(&transform_buffer.viewproj, XMMatrixTranspose(mat_view * mat_projection));
-
-        XMFLOAT4 scalingVector = {
-            quad->size.width * ((float)view->subImage.imageRect.extent.width / (float)_comp_desc.Width), quad->size.height, 1.f, 1.f};
-        XMMATRIX mat_model = XMMatrixAffineTransformation(XMLoadFloat4(&scalingVector),
-                                                          DirectX::g_XMZero,
-                                                          XMLoadFloat4((XMFLOAT4*)&quad->pose.orientation),
-                                                          XMLoadFloat3((XMFLOAT3*)&quad->pose.position));
-
-        // Account for the quad layer's space. If the location is unavailable
-        // (e.g. no projection layer space to locate against, or tracking loss)
-        // draw the quad untransformed rather than with a garbage pose.
+    XMMATRIX D3D11Mirror::layerSpaceTransform(const XrSpace layerSpace,
+                                              const XrSpace viewSpace,
+                                              const XrTime displayTime) {
+        // If the location is unavailable (no projection space, tracking loss)
+        // draw untransformed rather than with a garbage pose.
         XrSpaceVelocity velocity{XR_TYPE_SPACE_VELOCITY};
         XrSpaceLocation location{XR_TYPE_SPACE_LOCATION, &velocity};
         constexpr XrSpaceLocationFlags requiredFlags =
             XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
         if (viewSpace != XR_NULL_HANDLE &&
             XR_SUCCEEDED(
-                layer_OBSMirror::GetInstance()->xrLocateSpace(quad->space, viewSpace, displayTime, &location)) &&
+                layer_OBSMirror::GetInstance()->xrLocateSpace(layerSpace, viewSpace, displayTime, &location)) &&
             (location.locationFlags & requiredFlags) == requiredFlags) {
-            XMMATRIX mat_space = XMMatrixAffineTransformation(DirectX::g_XMOne,
-                                                              DirectX::g_XMZero,
-                                                              XMLoadFloat4((XMFLOAT4*)&location.pose.orientation),
-                                                              XMLoadFloat3((XMFLOAT3*)&location.pose.position));
-            mat_model = XMMatrixMultiply(mat_model, mat_space);
+            return XMMatrixAffineTransformation(DirectX::g_XMOne,
+                                                DirectX::g_XMZero,
+                                                XMLoadFloat4((XMFLOAT4*)&location.pose.orientation),
+                                                XMLoadFloat3((XMFLOAT3*)&location.pose.position));
         }
-
-        // Update the shader's constant buffer with the transform matrix info, and then draw the quad
-        XMStoreFloat4x4(&transform_buffer.world, XMMatrixTranspose(mat_model));
-        _d3d11MirrorContext->UpdateSubresource(_quadConstantBuffer.Get(), 0, nullptr, &transform_buffer, 0, 0);
-        _d3d11MirrorContext->DrawIndexed((UINT)_countof(quad_inds), 0, 0);
+        return XMMatrixIdentity();
     }
 
     bool D3D11Mirror::Blend(const XrCompositionLayerProjectionView* view,
@@ -1537,6 +1658,10 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
 
     uint32_t D3D11Mirror::getEyeIndex() const {
         return _initialized ? std::min(_pMirrorSurfaceData->eyeIndex.load(), 2u) : 0u;
+    }
+
+    float D3D11Mirror::getEyeOverlapPercent() const {
+        return _initialized ? std::clamp(_pMirrorSurfaceData->overlap, 0.0f, 100.0f) : 0.0f;
     }
 
     bool D3D11Mirror::createMirrorSurface() {

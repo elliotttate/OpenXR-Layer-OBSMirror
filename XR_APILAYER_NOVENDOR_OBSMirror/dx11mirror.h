@@ -60,6 +60,14 @@ namespace Mirror
                    const XrSpace space,
                    const XrTime displayTime);
 
+        void Blend(const XrCompositionLayerProjectionView* view,
+                   const XrFovf& hmdFov,
+                   const XrCompositionLayerCylinderKHR* cylinder,
+                   const DXGI_FORMAT format,
+                   const XrSpace space,
+                   const XrTime displayTime,
+                   const XrRect2Di* targetRect = nullptr);
+
         /// The eye Blend overloads and copyPerspectiveTex return false only on
         /// structural failures (source never registered, ring creation failed)
         /// so xrEndFrame can report an honest mirror state. Transient skips
@@ -88,6 +96,8 @@ namespace Mirror
         void checkOBSRunning();
 
         uint32_t getEyeIndex() const;
+
+        float getEyeOverlapPercent() const;
 
         /// Records the game's name in the shared diagnostics block so the OBS
         /// log can identify which application is (or is not) feeding frames.
@@ -162,6 +172,28 @@ namespace Mirror
         void checkFOVs(const XrFovf& hmdFov, const XrFovf& viewFov);
 
         UVRect writeQuadUVs(const XrRect2Di& imgRect, const D3D11_TEXTURE2D_DESC& srcDesc);
+
+        void writeQuadUVRange(const UVRect& uv);
+
+        void drawCylinder(const XrCompositionLayerProjectionView* view,
+                          const XrFovf& hmdFov,
+                          const XrCompositionLayerCylinderKHR* cylinder,
+                          const XrSpace viewSpace,
+                          const XrTime displayTime,
+                          const XrRect2Di& targetRect,
+                          const D3D11_TEXTURE2D_DESC& srcDesc);
+
+        /// Camera matrix shared by world-locked layers so they stay registered
+        /// with the (optionally smoothed) eye image.
+        DirectX::XMMATRIX layerViewProjection(const XrCompositionLayerProjectionView* view,
+                                              const XrFovf& hmdFov,
+                                              const XrTime displayTime);
+
+        /// Transform from a layer's space into the projection space, or
+        /// identity when it cannot be located.
+        DirectX::XMMATRIX layerSpaceTransform(const XrSpace layerSpace,
+                                              const XrSpace viewSpace,
+                                              const XrTime displayTime);
 
         void writeBlendConstants(float blendStartX,
                                  float blendEndX,
