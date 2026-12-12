@@ -988,21 +988,43 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
     void D3D11Mirror::Blend(const XrCompositionLayerProjectionView* view,
                             const XrFovf& hmdFov,
                             const XrCompositionLayerCylinderKHR* cylinder,
+                            const DXGI_FORMAT format,
                             const XrSpace viewSpace,
-                            const XrTime displayTime) {
-        if (!_initialized || !(cylinder->radius > 0.0f) || !(cylinder->centralAngle > 0.0f) ||
-            !(cylinder->aspectRatio > 0.0f))
+                            const XrTime displayTime,
+                            const XrRect2Di* targetRect) {
+        // The OBS tessellation currently supports finite positive radii only;
+        // OpenXR's zero and positive-infinity radii denote infinite cylinders.
+        const float radius = cylinder->radius;
+        const float angle = cylinder->centralAngle;
+        if (!_initialized || !std::isfinite(radius) || !(radius > 0.0f) ||
+            !std::isfinite(angle) || !(angle > 0.0f && angle < XM_2PI) ||
+            !std::isfinite(cylinder->aspectRatio) || !(cylinder->aspectRatio > 0.0f))
             return;
 
         auto it = _sourceData.find(cylinder->subImage.swapchain);
         if (it == _sourceData.end() || !it->second._texture)
             return;
 
-        if (_compositorTexture == nullptr || _mirrorTextures.size() == 0)
-            return;
-
         D3D11_TEXTURE2D_DESC srcDesc;
         it->second._texture->GetDesc(&srcDesc);
+        if (srcDesc.Width == 0 || srcDesc.Height == 0 || cylinder->subImage.imageRect.extent.width <= 0 ||
+            cylinder->subImage.imageRect.extent.height <= 0)
+            return;
+
+        if (_compositorTexture == nullptr || _mirrorTextures.empty()) {
+            // A cylinder-only frame may arrive before any projection image has
+            // initialized the mirror ring. Use the submitted source format only
+            // for that initial allocation; never reformat an existing ring from
+            // a UI layer's texture format.
+            checkCopyTex(view->subImage.imageRect.extent.width, view->subImage.imageRect.extent.height, format);
+        }
+        if (_compositorTexture == nullptr || _mirrorTextures.empty())
+            return;
+
+        XrRect2Di fullRect = {{0, 0}, {static_cast<int32_t>(_comp_desc.Width), static_cast<int32_t>(_comp_desc.Height)}};
+        const XrRect2Di& drawRect = targetRect ? *targetRect : fullRect;
+        if (drawRect.extent.width <= 0 || drawRect.extent.height <= 0)
+            return;
 
         syncToSource(it->second);
         ScopedKeyedMutex lock(it->second._keyedMutex.Get());
@@ -1012,9 +1034,17 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
 
         writeBlendConstants(0.0f, 0.0f, static_cast<float>(cylinder->subImage.imageArrayIndex), 0.0f);
         bindQuadPipeline(it->second);
+        drawCylinder(view, hmdFov, cylinder, viewSpace, displayTime, drawRect, srcDesc);
+    }
 
-        XrRect2Di rect = {{0, 0}, {static_cast<int32_t>(_comp_desc.Width), static_cast<int32_t>(_comp_desc.Height)}};
-        setTargetRect(rect);
+    void D3D11Mirror::drawCylinder(const XrCompositionLayerProjectionView* view,
+                                   const XrFovf& hmdFov,
+                                   const XrCompositionLayerCylinderKHR* cylinder,
+                                   const XrSpace viewSpace,
+                                   const XrTime displayTime,
+                                   const XrRect2Di& targetRect,
+                                   const D3D11_TEXTURE2D_DESC& srcDesc) {
+        setTargetRect(targetRect);
 
         quad_transform_buffer_t transform_buffer;
         XMStoreFloat4x4(&transform_buffer.viewproj,
@@ -1022,7 +1052,8 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
 
         // Same horizontal compensation as quad layers, applied in the layer's
         // local frame before its pose.
-        const float widthScale = (float)view->subImage.imageRect.extent.width / (float)_comp_desc.Width;
+        const float widthScale =
+            static_cast<float>(view->subImage.imageRect.extent.width) / static_cast<float>(targetRect.extent.width);
         const XMMATRIX mat_layer =
             XMMatrixScaling(widthScale, 1.0f, 1.0f) *
             XMMatrixAffineTransformation(DirectX::g_XMOne,
@@ -1034,8 +1065,10 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
         // XR_KHR_composition_layer_cylinder: the arc is centred on -Z around
         // the layer's Y axis; its height follows from the arc length.
         const float radius = cylinder->radius;
-        const float angle = std::min(cylinder->centralAngle, XM_2PI);
+        const float angle = cylinder->centralAngle;
         const float height = radius * angle / cylinder->aspectRatio;
+        if (!std::isfinite(height))
+            return;
         const uint32_t segments =
             std::clamp(static_cast<uint32_t>(std::ceil(angle / (XM_PI / 64.0f))), 1u, 128u);
         const float step = angle / static_cast<float>(segments);
@@ -1625,6 +1658,10 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
 
     uint32_t D3D11Mirror::getEyeIndex() const {
         return _initialized ? std::min(_pMirrorSurfaceData->eyeIndex.load(), 2u) : 0u;
+    }
+
+    float D3D11Mirror::getEyeOverlapPercent() const {
+        return _initialized ? std::clamp(_pMirrorSurfaceData->overlap, 0.0f, 100.0f) : 0.0f;
     }
 
     bool D3D11Mirror::createMirrorSurface() {

@@ -808,6 +808,7 @@ namespace {
                         "it cannot be mirrored\n",
                         viewLocateInfo->space);
                 }
+                _lastViewLocateSpace = views && siPtr ? viewLocateInfo->space : XR_NULL_HANDLE;
                 if (views && siPtr) {
                     if (_projectionViews.size() != *viewCountOutput) {
                         Log("Reference Space Type: %d\n", siPtr->referenceSpaceType);
@@ -879,6 +880,8 @@ namespace {
             if (_mirror && XR_SUCCEEDED(res)) {
                 _mirror->removeSpace(space);
             }
+            if (XR_SUCCEEDED(res) && _lastViewLocateSpace == space)
+                _lastViewLocateSpace = XR_NULL_HANDLE;
             return res;
         }
 
@@ -911,32 +914,36 @@ namespace {
                 }
 
                 if (outcome >= MirrorOutcome::NoProjectionLayer) {
-                    const XrCompositionLayerProjectionView* projView = &_projectionViews[0];
+                    const uint32_t selectedEye = _mirror->getEyeIndex();
+                    const bool cachedStereoViews = selectedEye >= 2 && _projectionViews.size() >= 2;
+                    uint32_t renderedEyeIndex =
+                        cachedStereoViews ? 2 : (selectedEye == 1 && _projectionViews.size() > 1 ? 1 : 0);
+                    const XrCompositionLayerProjectionView* projView =
+                        cachedStereoViews ? &_projectionViews[0] : &_projectionViews[renderedEyeIndex];
+                    const XrCompositionLayerProjectionView* mirrorView2 =
+                        cachedStereoViews ? &_projectionViews[1] : nullptr;
                     const XrCompositionLayerProjection* projLayer = nullptr;
 
-                    // This rect sizes the mirror ring on frames that carry
-                    // only quad layers. Applications routinely render at their
-                    // own scale rather than the runtime's recommendation, so
-                    // falling back to the recommendation rebuilt the ring at
-                    // the wrong size - and OBS dropped and reattached at a
-                    // different source resolution - every time a frame arrived
-                    // without a projection layer. Reuse whatever the
-                    // projection path last mirrored instead.
-                    _projectionViews[0].subImage.imageRect.offset.x = 0;
-                    _projectionViews[0].subImage.imageRect.offset.y = 0;
-                    if (_lastMirroredExtent.width > 0 && _lastMirroredExtent.height > 0) {
-                        _projectionViews[0].subImage.imageRect.extent = _lastMirroredExtent;
-                    } else {
-                        _projectionViews[0].subImage.imageRect.extent.width =
-                            _xrViewsList[0].recommendedImageRectWidth;
-                        _projectionViews[0].subImage.imageRect.extent.height =
-                            _xrViewsList[0].recommendedImageRectHeight;
+                    // Seed all cached eyes so layer-only frames can initialize
+                    // the mirror target before a projection has been submitted.
+                    const size_t cachedViewCount = std::min(_projectionViews.size(), _xrViewsList.size());
+                    for (size_t eye = 0; eye < cachedViewCount; ++eye) {
+                        auto& rect = _projectionViews[eye].subImage.imageRect;
+                        rect.offset = {0, 0};
+                        if (_lastMirroredExtent.width > 0 && _lastMirroredExtent.height > 0) {
+                            rect.extent = _lastMirroredExtent;
+                        } else {
+                            rect.extent.width = _xrViewsList[eye].recommendedImageRectWidth;
+                            rect.extent.height = _xrViewsList[eye].recommendedImageRectHeight;
+                        }
                     }
 
                     const bool includeQuadLayers = mirrorQuadLayers();
                     // Set when the mirrored view belongs to the eye we are not
                     // publishing this frame (see trackAlternateEyeRendering).
                     bool holdPublish = false;
+                    bool projectionMirrored = false;
+                    std::vector<const XrCompositionLayerCylinderKHR*> cylinderLayers;
                     uint32_t count = frameEndInfo->layerCount;
                     _diagSubmittedLayers = count;
                     _diagSawProjectionLayer = false;
@@ -964,6 +971,8 @@ namespace {
                                     uint32_t eyeIndex = _mirror->getEyeIndex();
                                     if (eyeIndex >= projLayer->viewCount)
                                         eyeIndex = 0;
+                                    renderedEyeIndex = eyeIndex;
+                                    mirrorView2 = nullptr;
                                     logSubmissionDetail(projLayer, eyeIndex);
                                     if (!stereo && !_monoProjectionLogged) {
                                         _monoProjectionLogged = true;
@@ -996,6 +1005,7 @@ namespace {
                                                                (DXGI_FORMAT)swapchainState._createInfo.format,
                                                                projLayer->space,
                                                                frameEndInfo->displayTime);
+                                            projectionMirrored = projectionMirrored || drew;
                                             outcome = std::max(
                                                 outcome,
                                                 drew ? MirrorOutcome::Mirroring : MirrorOutcome::DrawFailed);
@@ -1008,6 +1018,8 @@ namespace {
                                 } else {
                                     projView = &projLayer->views[0];
                                     const XrCompositionLayerProjectionView* projView2 = &projLayer->views[1];
+                                    mirrorView2 = projView2;
+                                    renderedEyeIndex = 2;
                                     if (isSwapchainHandled(projView->subImage.swapchain) &&
                                         isSwapchainHandled(projView2->subImage.swapchain)) {
                                         auto& swapchainState = _swapchains[projView->subImage.swapchain];
@@ -1023,6 +1035,7 @@ namespace {
                                                                (DXGI_FORMAT)swapchainState._createInfo.format,
                                                                projLayer->space,
                                                                frameEndInfo->displayTime);
+                                            projectionMirrored = projectionMirrored || drew;
                                             outcome = std::max(
                                                 outcome,
                                                 drew ? MirrorOutcome::Mirroring : MirrorOutcome::DrawFailed);
@@ -1056,26 +1069,59 @@ namespace {
                                 }
                             }
                         } else if (hdr->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR && includeQuadLayers) {
-                            const XrCompositionLayerCylinderKHR* cylinderLayer =
-                                reinterpret_cast<const XrCompositionLayerCylinderKHR*>(hdr);
-                            if (isSwapchainHandled(cylinderLayer->subImage.swapchain)) {
-                                auto& swapchainState = _swapchains[cylinderLayer->subImage.swapchain];
-                                if (swapchainState._lastAcquiredIndex != swapchainState._lastCopiedIndex)
-                                    updateSwapChainImages(cylinderLayer->subImage.swapchain, nullptr, false);
-                                if ((swapchainState._dx11LastTexture || swapchainState._dx12LastTexture) && projView) {
-                                    // Project with the FOV of the eye being mirrored: the
-                                    // eyes' FOVs are asymmetric, so eye 0's would shift
-                                    // the cylinder sideways in right-eye capture.
-                                    uint32_t eyeIndex = _mirror->getEyeIndex();
-                                    if (eyeIndex >= _projectionViews.size() ||
-                                        (projLayer && eyeIndex >= projLayer->viewCount))
-                                        eyeIndex = 0;
+                            cylinderLayers.push_back(reinterpret_cast<const XrCompositionLayerCylinderKHR*>(hdr));
+                        }
+                    }
+                    // Draw cylinders after the projection pass even if the
+                    // application listed them first. This also ensures their
+                    // reference space and output format are known.
+                    if (!holdPublish && (!projLayer || projectionMirrored)) {
+                        const XrSpace projectionSpace = projLayer ? projLayer->space : _lastViewLocateSpace;
+                        for (const XrCompositionLayerCylinderKHR* cylinderLayer : cylinderLayers) {
+                            if (!isSwapchainHandled(cylinderLayer->subImage.swapchain))
+                                continue;
+                            auto& swapchainState = _swapchains[cylinderLayer->subImage.swapchain];
+                            if (swapchainState._lastAcquiredIndex != swapchainState._lastCopiedIndex)
+                                updateSwapChainImages(cylinderLayer->subImage.swapchain, nullptr, false);
+                            if (!swapchainState._dx11LastTexture && !swapchainState._dx12LastTexture)
+                                continue;
+
+                            const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(swapchainState._createInfo.format);
+                            const auto visibleInEye = [cylinderLayer](uint32_t eyeIndex) {
+                                return cylinderLayer->eyeVisibility == XR_EYE_VISIBILITY_BOTH ||
+                                       (eyeIndex == 0 && cylinderLayer->eyeVisibility == XR_EYE_VISIBILITY_LEFT) ||
+                                       (eyeIndex == 1 && cylinderLayer->eyeVisibility == XR_EYE_VISIBILITY_RIGHT);
+                            };
+                            if (renderedEyeIndex >= 2 && mirrorView2) {
+                                XrRect2Di leftRect = {{0, 0}, projView->subImage.imageRect.extent};
+                                XrRect2Di rightRect = {{0, 0}, mirrorView2->subImage.imageRect.extent};
+                                rightRect.offset.x = static_cast<int32_t>(std::lround(
+                                    static_cast<float>(rightRect.extent.width) * _mirror->getEyeOverlapPercent() / 100.0f));
+                                if (visibleInEye(0))
                                     _mirror->Blend(projView,
-                                                   _projectionViews[eyeIndex].fov,
+                                                   _projectionViews[0].fov,
                                                    cylinderLayer,
-                                                   projLayer ? projLayer->space : XR_NULL_HANDLE,
-                                                   frameEndInfo->displayTime);
-                                }
+                                                   format,
+                                                   projectionSpace,
+                                                   frameEndInfo->displayTime,
+                                                   &leftRect);
+                                if (visibleInEye(1))
+                                    _mirror->Blend(mirrorView2,
+                                                   _projectionViews[1].fov,
+                                                   cylinderLayer,
+                                                   format,
+                                                   projectionSpace,
+                                                   frameEndInfo->displayTime,
+                                                   &rightRect);
+                            } else if (visibleInEye(renderedEyeIndex)) {
+                                const uint32_t fovIndex =
+                                    renderedEyeIndex < _projectionViews.size() ? renderedEyeIndex : 0;
+                                _mirror->Blend(projView,
+                                               _projectionViews[fovIndex].fov,
+                                               cylinderLayer,
+                                               format,
+                                               projectionSpace,
+                                               frameEndInfo->displayTime);
                             }
                         }
                     }
@@ -1777,6 +1823,7 @@ namespace {
 
         std::vector<XrViewConfigurationView> _xrViewsList{};
         std::vector<XrCompositionLayerProjectionView> _projectionViews{};
+        XrSpace _lastViewLocateSpace{XR_NULL_HANDLE};
 
         // The runtime's recommended per-eye size before overscan scaled it,
         // published for the Control Center's recording-shape calculation.

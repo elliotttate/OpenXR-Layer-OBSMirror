@@ -63,8 +63,10 @@ namespace Mirror
         void Blend(const XrCompositionLayerProjectionView* view,
                    const XrFovf& hmdFov,
                    const XrCompositionLayerCylinderKHR* cylinder,
+                   const DXGI_FORMAT format,
                    const XrSpace space,
-                   const XrTime displayTime);
+                   const XrTime displayTime,
+                   const XrRect2Di* targetRect = nullptr);
 
         /// The eye Blend overloads and copyPerspectiveTex return false only on
         /// structural failures (source never registered, ring creation failed)
@@ -94,6 +96,8 @@ namespace Mirror
         void checkOBSRunning();
 
         uint32_t getEyeIndex() const;
+
+        float getEyeOverlapPercent() const;
 
         /// Records the game's name in the shared diagnostics block so the OBS
         /// log can identify which application is (or is not) feeding frames.
@@ -170,6 +174,14 @@ namespace Mirror
         UVRect writeQuadUVs(const XrRect2Di& imgRect, const D3D11_TEXTURE2D_DESC& srcDesc);
 
         void writeQuadUVRange(const UVRect& uv);
+
+        void drawCylinder(const XrCompositionLayerProjectionView* view,
+                          const XrFovf& hmdFov,
+                          const XrCompositionLayerCylinderKHR* cylinder,
+                          const XrSpace viewSpace,
+                          const XrTime displayTime,
+                          const XrRect2Di& targetRect,
+                          const D3D11_TEXTURE2D_DESC& srcDesc);
 
         /// Camera matrix shared by world-locked layers so they stay registered
         /// with the (optionally smoothed) eye image.
